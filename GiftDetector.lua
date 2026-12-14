@@ -20,15 +20,26 @@
     Everything tunable lives in CONFIG.
 ]]
 
-if getgenv and getgenv().ForsakenDetectorLoaded then
-    warn("[FD] already loaded — getgenv().ForsakenDetectorUnload() first")
-    return
-end
-if getgenv then getgenv().ForsakenDetectorLoaded = true end
-
 -- Bumped on every push. Printed in the panel so a cached copy of the chunk
 -- is impossible to mistake for a fresh one.
-local BUILD = "2026-12-14.4"
+local BUILD = "2026-12-14.5"
+
+-- ══════════════════════════════════════════════════════════════════════
+-- LOADER  — idempotent: an earlier instance is torn down, never refused
+-- ══════════════════════════════════════════════════════════════════════
+
+local G = (function()
+    local ok, g = pcall(function() return getgenv() end)
+    if ok and type(g) == "table" then return g end
+    return _G
+end)()
+
+print(("[FD] build %s starting"):format(BUILD))
+
+if type(G.ForsakenDetectorUnload) == "function" then
+    pcall(G.ForsakenDetectorUnload)
+end
+G.ForsakenDetectorLoaded = true
 
 -- ══════════════════════════════════════════════════════════════════════
 -- CONFIG
@@ -137,6 +148,11 @@ local doorMap     = setmetatable({}, { __mode = "k" })  -- ImageButton -> door i
 -- ══════════════════════════════════════════════════════════════════════
 -- UI  (plain Roblox API only — nothing here can fail on an executor)
 -- ══════════════════════════════════════════════════════════════════════
+
+-- kill a zombie panel left by a dead chunk, so a reload never stacks two
+for _, prevGui in next, PlayerGui:GetChildren() do
+    if prevGui.Name == "ForsakenDetector" then prevGui:Destroy() end
+end
 
 local gui = Instance.new("ScreenGui")
 gui.Name           = "ForsakenDetector"
@@ -910,7 +926,7 @@ end
 local lastSignature, lastRender = nil, 0
 
 task.spawn(function()
-    while (not getgenv) or getgenv().ForsakenDetectorLoaded do
+    while G.ForsakenDetectorLoaded do
         local ok, err = pcall(function()
             local screen = findDoorScreen()
             if not screen then
@@ -939,7 +955,7 @@ end)
 -- door -> payout history
 task.spawn(function()
     local seenCount = 0
-    while (not getgenv) or getgenv().ForsakenDetectorLoaded do
+    while G.ForsakenDetectorLoaded do
         if #remoteLog > seenCount then
             for i = seenCount + 1, #remoteLog do
                 local r = remoteLog[i]
@@ -960,10 +976,8 @@ task.spawn(function()
     end
 end)
 
-if getgenv then
-    getgenv().ForsakenDetectorUnload = function()
-        getgenv().ForsakenDetectorLoaded = false
-        if gui and gui.Parent then gui:Destroy() end
-        print("[FD] unloaded")
-    end
+G.ForsakenDetectorUnload = function()
+    G.ForsakenDetectorLoaded = false
+    if gui and gui.Parent then gui:Destroy() end
+    print("[FD] unloaded")
 end
