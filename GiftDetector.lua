@@ -22,7 +22,7 @@
 
 -- Bumped on every push. Printed in the panel so a cached copy of the chunk
 -- is impossible to mistake for a fresh one.
-local BUILD = "2026-12-14.5"
+local BUILD = "2026-12-14.6"
 
 -- ══════════════════════════════════════════════════════════════════════
 -- LOADER  — idempotent: an earlier instance is torn down, never refused
@@ -54,6 +54,14 @@ local CONFIG = {
     AutoPick      = false,
     AutoPickDelay = 0.35,
     ShowImages    = true,
+
+    -- SafeMode = true keeps the script out of the game's Luau internals
+    -- entirely: no __namecall hook, no disabling of the client's own
+    -- connections. Everything below still works — door detection, tree
+    -- dump, F3 — because all of it is plain Instance reflection.
+    -- Set to false only if you accept a reconnect when the executor's
+    -- metamethod API misbehaves.
+    SafeMode = true,
 
     Width  = 580,
     Height = 420,
@@ -324,9 +332,10 @@ collapseBtn.MouseButton1Click:Connect(toggleBody)
 local function mark(b) return b and "ok" or "-" end
 
 emit("Forsaken Detector  build " .. BUILD, Color3.fromRGB(120, 230, 150), 14)
-emit(("executor: meta=%s conns=%s fire=%s"):format(
+emit(("executor: meta=%s conns=%s fire=%s  safeMode=%s"):format(
     mark(CAP.hookmetamethod or CAP.getrawmetatable),
-    mark(CAP.getconnections), mark(CAP.firesignal)),
+    mark(CAP.getconnections), mark(CAP.firesignal),
+    CONFIG.SafeMode and "on" or "OFF"),
     Color3.fromRGB(140, 148, 166))
 status.Text = "watching…"
 
@@ -756,32 +765,29 @@ local function pushRemote(dir, name, method, args)
     end
 end
 
-local wrapped = setmetatable({}, { __mode = "k" })
+-- Passive observer. Adds a listener beside the game's own; it never
+-- disables anything. The earlier build called conn:Disable(), which
+-- detached the client's real handlers and left the game unable to answer
+-- the server — that is what dropped the connection.
+local observed = setmetatable({}, { __mode = "k" })
 
-local function rewire(signal, dir, owner, method)
-    if not CAP.getconnections then return end
-    local ok, conns = pcall(getconnections, signal)
-    if not ok or not conns then return end
-    if #conns > 64 then return end
-    for _, c in next, conns do
-        local fn = c.Function
-        if fn and not wrapped[fn] then
-            wrapped[fn] = true
-            pcall(function() c:Disable() end)
-            signal:Connect(function(...)
-                pcall(pushRemote, dir, owner:GetFullName(), method, { ... })
-                return fn(...)
-            end)
-        end
-    end
+local function observe(signal, dir, owner, method)
+    if observed[signal] then return end
+    observed[signal] = true
+    local ok = pcall(function()
+        signal:Connect(function(...)
+            pcall(pushRemote, dir, owner:GetFullName(), method, { ... })
+        end)
+    end)
+    if not ok then observed[signal] = nil end
 end
 
 local function wireTree(container)
     for _, d in next, container:GetDescendants() do
         if d:IsA("RemoteEvent") then
-            rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
+            observe(d.OnClientEvent, "IN", d, "OnClientEvent")
         elseif d:IsA("RemoteFunction") then
-            rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
+            observe(d.OnClientInvoke, "IN", d, "OnClientInvoke")
         end
     end
 end
@@ -859,19 +865,25 @@ local function stage(name, fn)
     return ok
 end
 
-stage("namecall hook", installNamecallHook)
-stage("incoming wire", function()
+if not CONFIG.SafeMode then
+    stage("namecall hook", installNamecallHook)
+else
+    emit("  namecall hook: skipped (SafeMode)", Color3.fromRGB(140, 148, 166))
+end
+
+stage("incoming observe", function()
     wireTree(RS)
     wireTree(game:GetService("Workspace"))
 end)
-stage("late wire", function()
+
+stage("late observe", function()
     RS.DescendantAdded:Connect(function(d)
         task.defer(function()
             pcall(function()
                 if d:IsA("RemoteEvent") then
-                    rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
+                    observe(d.OnClientEvent, "IN", d, "OnClientEvent")
                 elseif d:IsA("RemoteFunction") then
-                    rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
+                    observe(d.OnClientInvoke, "IN", d, "OnClientInvoke")
                 end
             end)
         end)
