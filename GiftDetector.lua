@@ -276,6 +276,34 @@ end
 collapseBtn.MouseButton1Click:Connect(toggleBody)
 
 -- ══════════════════════════════════════════════════════════════════════
+-- BOOT REPORT  (emitted before any hooking, so the panel is never blank)
+-- ══════════════════════════════════════════════════════════════════════
+
+local CAP = {
+    getrawmetatable = has("getrawmetatable"),
+    setreadonly     = has("setreadonly"),
+    newcclosure     = has("newcclosure"),
+    getnamecallmethod = has("getnamecallmethod"),
+    getconnections  = has("getconnections"),
+    firesignal      = has("firesignal"),
+}
+
+local function mark(b) return b and "ok" or "MISSING" end
+
+emit("Forsaken Detector armed (lobby / pass doors).", Color3.fromRGB(120, 230, 150))
+emit(("hooks: meta=%s namecall=%s conns=%s firesignal=%s"):format(
+    mark(CAP.getrawmetatable), mark(CAP.getnamecallmethod),
+    mark(CAP.getconnections), mark(CAP.firesignal)),
+    Color3.fromRGB(150, 158, 176))
+emit("Open the three presents. F2 collapse | F3 force-dump.",
+    Color3.fromRGB(200, 210, 225))
+
+local function report(err, where)
+    emit(("FAIL %s: %s"):format(where, tostring(err)), Color3.fromRGB(255, 120, 120))
+    warn(("[FD] %s: %s"):format(where, tostring(err)))
+end
+
+-- ══════════════════════════════════════════════════════════════════════
 -- REMOTE CAPTURE
 -- ══════════════════════════════════════════════════════════════════════
 
@@ -294,24 +322,29 @@ local function pushRemote(dir, name, method, args)
     end
 end
 
-if has("hookmetamethod") and has("getnamecallmethod") then
-    local mt  = getrawmetatable(game)
-    local old = mt.__namecall
-    setreadonly(mt, false)
-    mt.__namecall = newcclosure(function(self, ...)
-        local method = getnamecallmethod()
-        if method == "FireServer" or method == "InvokeServer" then
-            local args = { ... }
-            pcall(pushRemote, "OUT", self:GetFullName(), method, args)
-            -- an outgoing 1/2/3 right around the door screen is the pick
-            if #args >= 1 and type(args[1]) == "number"
-            and args[1] >= 1 and args[1] <= 3 then
-                pendingPick = args[1]
+if CAP.getrawmetatable and CAP.getnamecallmethod then
+    local okHook, hookErr = pcall(function()
+        local mt  = getrawmetatable(game)
+        local old = mt.__namecall
+        if CAP.setreadonly then setreadonly(mt, false) end
+        mt.__namecall = newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" or method == "InvokeServer" then
+                local args = { ... }
+                pcall(pushRemote, "OUT", self:GetFullName(), method, args)
+                if #args >= 1 and type(args[1]) == "number"
+                and args[1] >= 1 and args[1] <= 3 then
+                    pendingPick = args[1]
+                end
             end
-        end
-        return old(self, ...)
+            return old(self, ...)
+        end)
+        if CAP.setreadonly then setreadonly(mt, true) end
     end)
-    setreadonly(mt, true)
+    if not okHook then report(hookErr, "namecall hook") end
+else
+    emit("namecall hook skipped — executor lacks the metamethod API.",
+        Color3.fromRGB(255, 205, 90))
 end
 
 local wrapped = setmetatable({}, { __mode = "k" })
@@ -344,17 +377,26 @@ local function wireRemotes(rootInst)
     end
 end
 
-wireRemotes(RS)
-wireRemotes(game:GetService("Workspace"))
-RS.DescendantAdded:Connect(function(d)
-    task.defer(function()
-        if d:IsA("RemoteEvent") then
-            rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
-        elseif d:IsA("RemoteFunction") then
-            rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
-        end
+do
+    local okWire, wireErr = pcall(function()
+        wireRemotes(RS)
+        wireRemotes(game:GetService("Workspace"))
     end)
-end)
+    if not okWire then report(wireErr, "initial remote wire") end
+
+    RS.DescendantAdded:Connect(function(d)
+        task.defer(function()
+            local ok, err = pcall(function()
+                if d:IsA("RemoteEvent") then
+                    rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
+                elseif d:IsA("RemoteFunction") then
+                    rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
+                end
+            end)
+            if not ok then warn("[FD] late wire: " .. tostring(err)) end
+        end)
+    end)
+end
 
 -- ══════════════════════════════════════════════════════════════════════
 -- MATCHING
@@ -750,6 +792,7 @@ local function runPassive()
     local screen = findDoorScreen()
     if not screen then
         lastSignature = nil
+        status.Text = "watching… F3 dump"
         return
     end
 
@@ -759,6 +802,7 @@ local function runPassive()
 
     lastSignature = sig
     lastRender    = os.clock()
+    status.Text   = "door screen found"
 
     local findings, buckets, unscoped, hits = analyse(screen)
     render(screen, findings, buckets, unscoped, hits, refreshState(false), false)
@@ -788,6 +832,7 @@ local function forcedDump()
     end
     local findings, buckets, unscoped, hits = analyse(best)
     render(best, findings, buckets, unscoped, hits, refreshState(true), true)
+    status.Text = "forced dump"
 end
 
 do
@@ -802,10 +847,6 @@ do
         end
     end)
 end
-
-emit("Forsaken Detector armed (lobby / pass doors).", Color3.fromRGB(120, 230, 150))
-emit("Open the three presents. Panel fills on detect.", Color3.fromRGB(200, 210, 225))
-emit("F2 collapse | F3 force-dump current screen", Color3.fromRGB(150, 158, 176))
 
 task.spawn(function()
     while getgenv().ForsakenDetectorLoaded do
