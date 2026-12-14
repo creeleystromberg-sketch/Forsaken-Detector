@@ -1,0 +1,14 @@
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# editor
+.vscode/
+.idea/
+*.swp
+*~
+
+# build leftovers
+*.log
+*.tmp
