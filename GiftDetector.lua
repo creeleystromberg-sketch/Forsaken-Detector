@@ -22,7 +22,7 @@
 
 -- Bumped on every push. Printed in the panel so a cached copy of the chunk
 -- is impossible to mistake for a fresh one.
-local BUILD = "2026-12-14.6"
+local BUILD = "2026-12-14.7"
 
 -- ══════════════════════════════════════════════════════════════════════
 -- LOADER  — idempotent: an earlier instance is torn down, never refused
@@ -67,8 +67,19 @@ local CONFIG = {
     Height = 420,
 
     Patterns = {
-        "pass", "gift", "present", "door", "spectre", "express",
-        "carriage", "reward", "ticket", "lucky", "roll",
+        "workshop", "exchange", "pass", "gift", "present", "door",
+        "spectre", "express", "carriage", "reward", "ticket", "lucky", "roll",
+    },
+
+    -- Attribute keys that exist on every door regardless of payout. Live
+    -- capture off WorkshopEventUI shows these as pure cosmetic noise; they
+    -- are skipped unless their value itself names a reward.
+    IgnoreAttrs = {
+        plaque_tier = true, plaque_tier_shine = true, redinside = true,
+        toys_icon = true, void_ring_boil = true, void_core = true,
+        door_hole = true, door_glow = true, door_shut_boil = true,
+        door_open_boil = true, doorlabel = true, pickdoor = true,
+        doorstate = true, doorstateid = true,
     },
 
     RewardTokens = {
@@ -409,6 +420,13 @@ local function doorIndexOf(inst)
     local cur, guard = inst, 0
     while cur and cur ~= game and guard < 64 do
         guard += 1
+
+        -- authoritative: the door carries its own index
+        local ok, pick = pcall(function() return cur:GetAttribute("PickDoor") end)
+        if ok and type(pick) == "number" and pick >= 1 and pick <= 3 then
+            return math.floor(pick)
+        end
+
         local n = (cur.Name or ""):lower():gsub("%s+", "")
         for idx, spellings in next, CONFIG.DoorLabels do
             for _, s in ipairs(spellings) do
@@ -421,7 +439,7 @@ local function doorIndexOf(inst)
 end
 
 local function dumpTree(rootInst)
-    local out, seen = {}, 0
+    local out, meta, seen = {}, {}, 0
     local stack = { { rootInst, 0, nil } }
 
     while #stack > 0 do
@@ -439,10 +457,18 @@ local function dumpTree(rootInst)
         local okA, attrs = pcall(function() return inst:GetAttributes() end)
         if okA and attrs then
             for k, v in next, attrs do
+                local key = tostring(k)
                 out[#out + 1] = {
-                    path = path .. "#" .. tostring(k), value = fmt(v),
-                    kind = "attr", hidden = isHidden, door = door,
+                    path = path .. "#" .. key, value = fmt(v),
+                    kind = "attr", hidden = isHidden, door = door, key = key,
                 }
+                if key == "PickDoor" and type(v) == "number" then
+                    local d = math.floor(v)
+                    if d >= 1 and d <= 3 then
+                        meta[d] = meta[d] or {}
+                        meta[d].pick = d
+                    end
+                end
             end
         end
 
@@ -450,8 +476,12 @@ local function dumpTree(rootInst)
             if inst.Text and #inst.Text > 0 then
                 out[#out + 1] = {
                     path = path, value = inst.Text, kind = "text",
-                    hidden = isHidden, door = door,
+                    hidden = isHidden, door = door, key = inst.Name,
                 }
+                if inst.Name == "DoorLabel" and door then
+                    meta[door] = meta[door] or {}
+                    meta[door].label = inst.Text
+                end
             end
         end
 
@@ -459,7 +489,7 @@ local function dumpTree(rootInst)
             if inst.Image and #inst.Image > 0 then
                 out[#out + 1] = {
                     path = path, value = inst.Image, kind = "image",
-                    hidden = isHidden, door = door,
+                    hidden = isHidden, door = door, key = inst.Name,
                 }
             end
         end
@@ -469,7 +499,7 @@ local function dumpTree(rootInst)
             if okV then
                 out[#out + 1] = {
                     path = path, value = fmt(v), kind = "value",
-                    hidden = isHidden, door = door,
+                    hidden = isHidden, door = door, key = inst.Name,
                 }
             end
         end
@@ -484,7 +514,7 @@ local function dumpTree(rootInst)
         end
     end
 
-    return out
+    return out, meta
 end
 
 -- ══════════════════════════════════════════════════════════════════════
@@ -617,26 +647,37 @@ end
 -- ANALYSIS / RENDER
 -- ══════════════════════════════════════════════════════════════════════
 
+local function isNoiseKey(key)
+    if type(key) ~= "string" then return false end
+    return CONFIG.IgnoreAttrs[key:lower()] == true
+end
+
 local function analyse(screen)
-    local findings = dumpTree(screen)
+    local findings, meta = dumpTree(screen)
     local buckets  = { [1] = {}, [2] = {}, [3] = {} }
     local unscoped = {}
     local hits     = 0
 
     for _, f in ipairs(findings) do
-        local interesting = matchesReward(f.value)
-        local suspicious  = f.hidden and f.kind ~= "image" and #f.value > 0
-        if interesting or suspicious then
+        local reward     = matchesReward(f.value)
+        local hiddenText = f.kind == "text" and f.hidden and #f.value > 0
+        local noise      = f.kind == "attr" and isNoiseKey(f.key)
+
+        -- an attribute only counts when its value names a reward; a hidden
+        -- text node always counts. Everything else is cosmetic churn.
+        if (reward or hiddenText) and (not noise or reward) then
             hits += 1
             local bucket = f.door and buckets[f.door] or unscoped
             bucket[#bucket + 1] = f
         end
     end
 
-    return findings, buckets, unscoped, hits
+    return findings, buckets, unscoped, hits, meta
 end
 
-local function render(screen, findings, buckets, unscoped, hits, stateLines, forced)
+local ROMAN = { "I", "II", "III" }
+
+local function render(screen, findings, buckets, unscoped, hits, stateLines, forced, meta)
     clearBody()
 
     emit((forced and "FORCED DUMP: " or "screen: ") .. screen:GetFullName(),
@@ -644,42 +685,58 @@ local function render(screen, findings, buckets, unscoped, hits, stateLines, for
     emit(("matched by %s | nodes %d | flagged %d"):format(foundBy, #findings, hits),
         Color3.fromRGB(140, 148, 166))
 
-    local names, anyDoor = { "DOOR I", "DOOR II", "DOOR III" }, false
-
+    -- every door the client actually exposes, with its own declared index
+    local anyDoor, anyPayout = false, false
     for idx = 1, 3 do
-        local b = buckets[idx]
-        if b and #b > 0 then
+        local m = meta and meta[idx]
+        local b = buckets[idx] or {}
+        if m or #b > 0 then
             anyDoor = true
-            emit(names[idx], Color3.fromRGB(255, 205, 90), 13)
-            for _, f in ipairs(b) do
-                local tag = f.hidden and "  [hidden]" or ""
-                emit(("   %s: %s%s"):format(f.kind, f.value, tag),
-                    f.hidden and Color3.fromRGB(255, 130, 130) or Color3.fromRGB(200, 210, 225))
+            local head = ("DOOR %s"):format(ROMAN[idx])
+            if m and m.pick then head = head .. ("   pick=%d"):format(m.pick) end
+            if m and m.label then head = head .. ("   label=%s"):format(m.label) end
+            emit(head, Color3.fromRGB(255, 205, 90), 13)
+
+            if #b == 0 then
+                emit("   no payout field on this door", Color3.fromRGB(140, 148, 166))
+            else
+                for _, f in ipairs(b) do
+                    local tag = f.hidden and "  [hidden]" or ""
+                    emit(("   %s: %s%s"):format(f.kind, f.value, tag),
+                        f.hidden and Color3.fromRGB(255, 130, 130) or Color3.fromRGB(200, 210, 225))
+                    if matchesReward(f.value) then anyPayout = true end
+                end
             end
         end
     end
 
     if #unscoped > 0 then
         emit("UNSCOPED", Color3.fromRGB(255, 205, 90))
-        local cap = math.min(#unscoped, 30)
+        local cap = math.min(#unscoped, 20)
         for i = 1, cap do
             local f = unscoped[i]
             local tag = f.hidden and "  [hidden]" or ""
             emit(("   %s: %s%s"):format(f.kind, f.value, tag),
                 f.hidden and Color3.fromRGB(255, 130, 130) or Color3.fromRGB(200, 210, 225))
+            if matchesReward(f.value) then anyPayout = true end
         end
         if #unscoped > cap then
             emit(("   ... %d more"):format(#unscoped - cap), Color3.fromRGB(140, 148, 166))
         end
     end
 
-    if anyDoor then
-        emit("")
-        emit("FOUND — open the door naming the ticket.", Color3.fromRGB(120, 230, 150), 14)
-    elseif #unscoped == 0 then
-        emit("")
-        emit("Nothing client-side in this screen.", Color3.fromRGB(255, 150, 110))
-        emit("Roll lands on click, or the doors are elsewhere — press F3.", Color3.fromRGB(170, 178, 196))
+    emit("")
+    if anyPayout then
+        emit("FOUND — a door names a payout. Open that one.",
+            Color3.fromRGB(120, 230, 150), 14)
+    elseif anyDoor then
+        emit("no payout attached to any door.", Color3.fromRGB(255, 150, 110), 14)
+        emit("Doors expose only their index — the roll happens server-side", Color3.fromRGB(190, 198, 214))
+        emit("on click. Nothing here predicts it.", Color3.fromRGB(190, 198, 214))
+    else
+        emit("this screen holds no doors.", Color3.fromRGB(255, 150, 110))
+        emit("Open the gift picker, or press F3 on the screen that has it.",
+            Color3.fromRGB(170, 178, 196))
     end
 
     if #stateLines > 0 then
@@ -913,8 +970,8 @@ local function forcedDump()
         emit("F3: no enabled ScreenGui found.", Color3.fromRGB(255, 120, 120))
         return
     end
-    local findings, buckets, unscoped, hits = analyse(best)
-    render(best, findings, buckets, unscoped, hits, scanState(), true)
+    local findings, buckets, unscoped, hits, meta = analyse(best)
+    render(best, findings, buckets, unscoped, hits, scanState(), true, meta)
     status.Text = "forced dump"
 end
 
@@ -955,8 +1012,8 @@ task.spawn(function()
             lastRender    = os.clock()
 
             status.Text = "doors found (" .. foundBy .. ")"
-            local findings, buckets, unscoped, hits = analyse(screen)
-            render(screen, findings, buckets, unscoped, hits, scanState(), false)
+            local findings, buckets, unscoped, hits, meta = analyse(screen)
+            render(screen, findings, buckets, unscoped, hits, scanState(), false, meta)
             tryAutoPick(screen, buckets)
         end)
         if not ok then warn("[FD] loop: " .. tostring(err)) end
