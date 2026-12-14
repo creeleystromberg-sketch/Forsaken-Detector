@@ -1,65 +1,58 @@
 --[[
     Forsaken Detector — gift door contents inspector  (lobby / battle pass)
     ------------------------------------------------------------------
-    Scope: the Spectre Express pass gift screen — the three presents
-    labelled I / II / III. The only payouts on those doors are candy
-    canes and the Golden Ticket, so the panel is built around exactly
-    those two outcomes.
+    Scope: the Spectre Express pass gift screen — three presents labelled
+    I / II / III. The only payouts are candy canes and the Golden Ticket,
+    so the panel is built around exactly those two outcomes.
 
-    Load from an executor while sitting in the lobby. Two ways to drive it:
+    Load order matters here. The panel is built first, using nothing but
+    plain Roblox Instance API. Every executor-specific call after that runs
+    inside its own pcall and reports on screen. A missing capability can no
+    longer blank the panel or stop the loop — the worst case is one red
+    line saying which piece is absent.
 
-      · passive  — it watches PlayerGui for the door screen and dumps it
-      · manual   — F3 dumps whatever ScreenGui you are looking at, no
-                   name matching required (use this when patterns miss)
+    Core detection uses zero executor functions, so F3 always works:
+      1. name pattern on an enabled ScreenGui
+      2. three sibling labels reading I / II / III
+      3. three image buttons sharing one asset id, distinct X positions
+         (this is the actual door UI — it survives any renaming)
 
-    What it reports, in order:
-      1. Every text, image, attribute and ValueBase inside the door
-         screen — including objects with Visible=false, Transparency>=0.99
-         or zero size, which is where a pre-rolled payout would sit.
-      2. The pass state replicated to you: your own Player attributes and
-         the pass/gift containers in ReplicatedStorage.
-      3. Live remote traffic — what leaves on click and what comes back.
-      4. A door→payout history, built from your own opens, so a fixed
-         layout (if one exists) becomes visible after a few runs.
-
-    Everything tunable lives in CONFIG. Edit, do not rewrite.
+    Everything tunable lives in CONFIG.
 ]]
 
-if getgenv().ForsakenDetectorLoaded then
+if getgenv and getgenv().ForsakenDetectorLoaded then
     warn("[FD] already loaded — getgenv().ForsakenDetectorUnload() first")
     return
 end
-getgenv().ForsakenDetectorLoaded = true
+if getgenv then getgenv().ForsakenDetectorLoaded = true end
 
 -- ══════════════════════════════════════════════════════════════════════
 -- CONFIG
 -- ══════════════════════════════════════════════════════════════════════
 
 local CONFIG = {
-    PollInterval  = 0.20,   -- seconds between door-screen scans
-    MaxNodes      = 4000,   -- hard ceiling on instances walked per dump
-    MaxDepth      = 10,     -- tree depth ceiling
-    MaxTableItems = 80,     -- items printed per table in remote logs
-    HistorySize   = 400,    -- remote log ring buffer
-    AutoPick      = false,  -- fires the door scored as holding a ticket
-    AutoPickDelay = 0.35,   -- settle time before auto-pick fires
-    ShowImages    = true,   -- surface Image asset ids too
+    PollInterval  = 0.25,
+    MaxNodes      = 4000,
+    MaxDepth      = 10,
+    MaxTableItems = 60,
+    HistorySize   = 400,
+    AutoPick      = false,
+    AutoPickDelay = 0.35,
+    ShowImages    = true,
+    Compact       = true,   -- shrink the panel while it has nothing to show
 
-    -- Door-screen container names. The pass UI is the whole target now,
-    -- so "pass" belongs here. If the panel stays empty while the doors are
-    -- on screen, press F3 instead of editing this list.
+    Width  = 580,
+    Height = 420,
+
     Patterns = {
         "pass", "gift", "present", "door", "spectre", "express",
-        "carriage", "reward", "ticket", "lucky", "roll", "respin",
+        "carriage", "reward", "ticket", "lucky", "roll",
     },
 
-    -- The only two payouts on these doors. Kept narrow on purpose: a wide
-    -- vocabulary turns every decorative label into a false hit.
     RewardTokens = {
         "ticket", "golden", "candy", "cane", "билет", "конфет",
     },
 
-    -- Door label spellings, used to bind a payout blob to a door index.
     DoorLabels = {
         [1] = { "1", "i", "one", "door1", "gift1", "present1" },
         [2] = { "2", "ii", "two", "door2", "gift2", "present2" },
@@ -68,16 +61,31 @@ local CONFIG = {
 }
 
 -- ══════════════════════════════════════════════════════════════════════
--- SERVICES / GUARDS
+-- SERVICES / EXECUTOR PROBE
 -- ══════════════════════════════════════════════════════════════════════
 
-local Players      = game:GetService("Players")
-local RS           = game:GetService("ReplicatedStorage")
-local LP           = Players.LocalPlayer
-local PlayerGui    = LP:WaitForChild("PlayerGui")
+local Players   = game:GetService("Players")
+local RS        = game:GetService("ReplicatedStorage")
+local LP        = Players.LocalPlayer
+local PlayerGui = LP:WaitForChild("PlayerGui")
 
-local ENV = (getfenv and getfenv()) or _G
-local has = function(fn) return type(ENV[fn]) == "function" end
+local ENV = (function()
+    local ok, e = pcall(function() return getfenv() end)
+    if ok and type(e) == "table" then return e end
+    return _G
+end)()
+
+local function has(fn) return type(ENV[fn]) == "function" end
+
+local CAP = {
+    hookmetamethod    = has("hookmetamethod"),
+    getrawmetatable   = has("getrawmetatable"),
+    setreadonly       = has("setreadonly"),
+    newcclosure       = has("newcclosure"),
+    getnamecallmethod = has("getnamecallmethod"),
+    getconnections    = has("getconnections"),
+    firesignal        = has("firesignal"),
+}
 
 -- ══════════════════════════════════════════════════════════════════════
 -- SERIALIZER
@@ -89,7 +97,7 @@ local function fmt(v, depth, seen)
     local t = type(v)
 
     if t == "string" then
-        return ("%q"):format(v:sub(1, 200))
+        return ("%q"):format(v:sub(1, 180))
     elseif t ~= "table" then
         if t == "Instance" then return v:GetFullName() end
         return tostring(v)
@@ -114,7 +122,17 @@ local function fmt(v, depth, seen)
 end
 
 -- ══════════════════════════════════════════════════════════════════════
--- OVERLAY
+-- SHARED STATE  (declared before anything that reads it)
+-- ══════════════════════════════════════════════════════════════════════
+
+local remoteLog   = {}
+local remoteCount = 0
+local pendingPick = nil
+local history     = {}
+local doorMap     = setmetatable({}, { __mode = "k" })  -- ImageButton -> door index
+
+-- ══════════════════════════════════════════════════════════════════════
+-- UI  (plain Roblox API only — nothing here can fail on an executor)
 -- ══════════════════════════════════════════════════════════════════════
 
 local gui = Instance.new("ScreenGui")
@@ -125,13 +143,13 @@ gui.DisplayOrder   = 9999
 gui.Parent         = PlayerGui
 
 local root = Instance.new("Frame")
-root.Size                    = UDim2.fromOffset(600, 420)
-root.Position                = UDim2.new(0, 24, 0.5, -210)
-root.BackgroundColor3        = Color3.fromRGB(16, 17, 22)
-root.BackgroundTransparency  = 0.06
-root.BorderSizePixel         = 0
-root.Active                  = true
-root.Parent                  = gui
+root.Size                   = UDim2.fromOffset(CONFIG.Width, 120)
+root.Position               = UDim2.new(0.5, -CONFIG.Width / 2, 0, 60)
+root.BackgroundColor3       = Color3.fromRGB(16, 17, 22)
+root.BackgroundTransparency = 0.05
+root.BorderSizePixel        = 0
+root.Active                 = true
+root.Parent                 = gui
 
 do
     local corner = Instance.new("UICorner")
@@ -145,7 +163,7 @@ do
 end
 
 local header = Instance.new("Frame")
-header.Size             = UDim2.new(1, 0, 0, 34)
+header.Size             = UDim2.new(1, 0, 0, 32)
 header.BackgroundColor3 = Color3.fromRGB(26, 28, 36)
 header.BorderSizePixel  = 0
 header.Parent           = root
@@ -156,7 +174,7 @@ do
 end
 
 local title = Instance.new("TextLabel")
-title.Size                   = UDim2.new(0, 240, 1, 0)
+title.Size                   = UDim2.new(0, 200, 1, 0)
 title.Position               = UDim2.new(0, 12, 0, 0)
 title.BackgroundTransparency = 1
 title.Font                   = Enum.Font.GothamBold
@@ -167,19 +185,19 @@ title.Text                   = "Forsaken Detector"
 title.Parent                 = header
 
 local status = Instance.new("TextLabel")
-status.Size                   = UDim2.new(0, 150, 1, 0)
-status.Position               = UDim2.new(1, -215, 0, 0)
+status.Size                   = UDim2.new(0, 250, 1, 0)
+status.Position               = UDim2.new(1, -300, 0, 0)
 status.BackgroundTransparency = 1
 status.Font                   = Enum.Font.Gotham
 status.TextSize               = 12
 status.TextColor3             = Color3.fromRGB(130, 140, 160)
 status.TextXAlignment         = Enum.TextXAlignment.Right
-status.Text                   = "F2 collapse | F3 dump"
+status.Text                   = "booting…"
 status.Parent                 = header
 
 local collapseBtn = Instance.new("TextButton")
 collapseBtn.Size             = UDim2.fromOffset(26, 22)
-collapseBtn.Position         = UDim2.new(1, -34, 0, 6)
+collapseBtn.Position         = UDim2.new(1, -34, 0, 5)
 collapseBtn.BackgroundColor3 = Color3.fromRGB(48, 50, 62)
 collapseBtn.BorderSizePixel  = 0
 collapseBtn.Font             = Enum.Font.GothamBold
@@ -195,30 +213,31 @@ do
 end
 
 local body = Instance.new("ScrollingFrame")
-body.Size                = UDim2.new(1, -16, 1, -44)
-body.Position            = UDim2.new(0, 8, 0, 38)
+body.Size                   = UDim2.new(1, -16, 1, -36)
+body.Position               = UDim2.new(0, 8, 0, 34)
 body.BackgroundTransparency = 1
-body.BorderSizePixel     = 0
-body.ScrollBarThickness  = 4
-body.ScrollBarImageColor3 = Color3.fromRGB(80, 90, 110)
-body.CanvasSize          = UDim2.new()
-body.AutomaticCanvasSize = Enum.AutomaticSize.Y
-body.Parent              = root
+body.BorderSizePixel        = 0
+body.ScrollBarThickness     = 4
+body.ScrollBarImageColor3   = Color3.fromRGB(80, 90, 110)
+body.CanvasSize             = UDim2.new()
+body.AutomaticCanvasSize    = Enum.AutomaticSize.Y
+body.Parent                 = root
 
 local layout = Instance.new("UIListLayout")
-layout.Padding   = UDim.new(0, 4)
+layout.Padding   = UDim.new(0, 3)
 layout.SortOrder = Enum.SortOrder.LayoutOrder
 layout.Parent    = body
 
-local order = 0
+local order   = 0
+local collapsed = false
 
-local function addLine(text, color)
+local function addLine(text, color, size)
     local l = Instance.new("TextLabel")
-    l.Size                   = UDim2.new(1, -8, 0, 0)
+    l.Size                   = UDim2.new(1, -10, 0, 0)
     l.AutomaticSize          = Enum.AutomaticSize.Y
     l.BackgroundTransparency = 1
     l.Font                   = Enum.Font.Code
-    l.TextSize               = 12
+    l.TextSize               = size or 12
     l.TextWrapped            = true
     l.TextXAlignment         = Enum.TextXAlignment.Left
     l.TextYAlignment         = Enum.TextYAlignment.Top
@@ -228,9 +247,10 @@ local function addLine(text, color)
     l.Parent                 = body
 end
 
-local function emit(text, color)
+local function emit(text, color, size)
     order += 1
-    addLine(text, color)
+    addLine(text, color, size)
+    print("[FD] " .. tostring(text))
 end
 
 local function clearBody()
@@ -241,12 +261,18 @@ local function clearBody()
 end
 
 local function toggleBody()
-    local c = not body.Visible
-    body.Visible = c
-    root.Size = c and UDim2.fromOffset(600, 420) or UDim2.fromOffset(600, 34)
+    collapsed = not collapsed
+    if collapsed then
+        body.Visible = false
+        root.Size = UDim2.fromOffset(CONFIG.Width, 32)
+        status.Text = "collapsed | F2"
+    else
+        body.Visible = true
+        root.Size = UDim2.fromOffset(CONFIG.Width, CONFIG.Height)
+        status.Text = "watching…"
+    end
 end
 
--- drag
 do
     local dragging, dragStart, startPos
     header.InputBegan:Connect(function(input)
@@ -275,131 +301,18 @@ end
 
 collapseBtn.MouseButton1Click:Connect(toggleBody)
 
--- ══════════════════════════════════════════════════════════════════════
--- BOOT REPORT  (emitted before any hooking, so the panel is never blank)
--- ══════════════════════════════════════════════════════════════════════
+-- boot lines go up before any executor call is attempted
+local function mark(b) return b and "ok" or "-" end
 
-local CAP = {
-    getrawmetatable = has("getrawmetatable"),
-    setreadonly     = has("setreadonly"),
-    newcclosure     = has("newcclosure"),
-    getnamecallmethod = has("getnamecallmethod"),
-    getconnections  = has("getconnections"),
-    firesignal      = has("firesignal"),
-}
-
-local function mark(b) return b and "ok" or "MISSING" end
-
-emit("Forsaken Detector armed (lobby / pass doors).", Color3.fromRGB(120, 230, 150))
-emit(("hooks: meta=%s namecall=%s conns=%s firesignal=%s"):format(
-    mark(CAP.getrawmetatable), mark(CAP.getnamecallmethod),
+emit("Forsaken Detector", Color3.fromRGB(120, 230, 150), 14)
+emit(("executor: meta=%s conns=%s fire=%s"):format(
+    mark(CAP.hookmetamethod or CAP.getrawmetatable),
     mark(CAP.getconnections), mark(CAP.firesignal)),
-    Color3.fromRGB(150, 158, 176))
-emit("Open the three presents. F2 collapse | F3 force-dump.",
-    Color3.fromRGB(200, 210, 225))
-
-local function report(err, where)
-    emit(("FAIL %s: %s"):format(where, tostring(err)), Color3.fromRGB(255, 120, 120))
-    warn(("[FD] %s: %s"):format(where, tostring(err)))
-end
+    Color3.fromRGB(140, 148, 166))
+status.Text = "watching…"
 
 -- ══════════════════════════════════════════════════════════════════════
--- REMOTE CAPTURE
--- ══════════════════════════════════════════════════════════════════════
-
-local remoteLog    = {}
-local remoteCount  = 0
-local pendingPick  = nil      -- door index the user just clicked
-local history      = {}       -- { door = n, payout = "..." }
-
-local function pushRemote(dir, name, method, args)
-    remoteCount += 1
-    table.insert(remoteLog, {
-        t = os.clock(), dir = dir, name = name, method = method, args = args,
-    })
-    while #remoteLog > CONFIG.HistorySize do
-        table.remove(remoteLog, 1)
-    end
-end
-
-if CAP.getrawmetatable and CAP.getnamecallmethod then
-    local okHook, hookErr = pcall(function()
-        local mt  = getrawmetatable(game)
-        local old = mt.__namecall
-        if CAP.setreadonly then setreadonly(mt, false) end
-        mt.__namecall = newcclosure(function(self, ...)
-            local method = getnamecallmethod()
-            if method == "FireServer" or method == "InvokeServer" then
-                local args = { ... }
-                pcall(pushRemote, "OUT", self:GetFullName(), method, args)
-                if #args >= 1 and type(args[1]) == "number"
-                and args[1] >= 1 and args[1] <= 3 then
-                    pendingPick = args[1]
-                end
-            end
-            return old(self, ...)
-        end)
-        if CAP.setreadonly then setreadonly(mt, true) end
-    end)
-    if not okHook then report(hookErr, "namecall hook") end
-else
-    emit("namecall hook skipped — executor lacks the metamethod API.",
-        Color3.fromRGB(255, 205, 90))
-end
-
-local wrapped = setmetatable({}, { __mode = "k" })
-
-local function rewire(signal, dir, owner, method)
-    if not has("getconnections") then return end
-    local ok, conns = pcall(getconnections, signal)
-    if not ok or not conns then return end
-    if #conns > 64 then return end
-    for _, c in next, conns do
-        local fn = c.Function
-        if fn and not wrapped[fn] then
-            wrapped[fn] = true
-            pcall(function() c:Disable() end)
-            signal:Connect(function(...)
-                pcall(pushRemote, dir, owner:GetFullName(), method, { ... })
-                return fn(...)
-            end)
-        end
-    end
-end
-
-local function wireRemotes(rootInst)
-    for _, d in next, rootInst:GetDescendants() do
-        if d:IsA("RemoteEvent") then
-            rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
-        elseif d:IsA("RemoteFunction") then
-            rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
-        end
-    end
-end
-
-do
-    local okWire, wireErr = pcall(function()
-        wireRemotes(RS)
-        wireRemotes(game:GetService("Workspace"))
-    end)
-    if not okWire then report(wireErr, "initial remote wire") end
-
-    RS.DescendantAdded:Connect(function(d)
-        task.defer(function()
-            local ok, err = pcall(function()
-                if d:IsA("RemoteEvent") then
-                    rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
-                elseif d:IsA("RemoteFunction") then
-                    rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
-                end
-            end)
-            if not ok then warn("[FD] late wire: " .. tostring(err)) end
-        end)
-    end)
-end
-
--- ══════════════════════════════════════════════════════════════════════
--- MATCHING
+-- MATCHING HELPERS
 -- ══════════════════════════════════════════════════════════════════════
 
 local function matchesPattern(s)
@@ -443,8 +356,6 @@ local function visibleChain(inst)
     return true
 end
 
--- A node is "hidden" when it exists on screen but is not readable:
--- invisible ancestor, fully transparent, zero size, or invisible text.
 local function hidden(inst)
     local cur = inst
     while cur and cur ~= game do
@@ -464,6 +375,9 @@ local function hidden(inst)
 end
 
 local function doorIndexOf(inst)
+    local mapped = doorMap[inst]
+    if mapped then return mapped end
+
     local cur, guard = inst, 0
     while cur and cur ~= game and guard < 64 do
         guard += 1
@@ -479,8 +393,7 @@ local function doorIndexOf(inst)
 end
 
 local function dumpTree(rootInst)
-    local out  = {}
-    local seen = 0
+    local out, seen = {}, 0
     local stack = { { rootInst, 0, nil } }
 
     while #stack > 0 do
@@ -547,7 +460,7 @@ local function dumpTree(rootInst)
 end
 
 -- ══════════════════════════════════════════════════════════════════════
--- STATE SCAN  (player attributes + replicated pass containers)
+-- REPLICATED STATE
 -- ══════════════════════════════════════════════════════════════════════
 
 local function scanState()
@@ -556,7 +469,7 @@ local function scanState()
     local ok, attrs = pcall(function() return LP:GetAttributes() end)
     if ok and attrs then
         for k, v in next, attrs do
-            lines[#lines + 1] = ("LocalPlayer#%s = %s"):format(k, fmt(v))
+            lines[#lines + 1] = ("Player#%s = %s"):format(k, fmt(v))
         end
     end
 
@@ -577,7 +490,7 @@ local function scanState()
                 if okV then parts[#parts + 1] = "Value=" .. fmt(v) end
             end
             if #parts > 0 then
-                lines[#lines + 1] = d:GetFullName() .. " {" .. table.concat(parts, ", ") .. "}"
+                lines[#lines + 1] = d.Name .. " {" .. table.concat(parts, ", ") .. "}"
             end
         end
     end
@@ -586,37 +499,89 @@ local function scanState()
 end
 
 -- ══════════════════════════════════════════════════════════════════════
--- DOOR SCREEN DETECTION
+-- DOOR SCREEN DETECTION  (three independent strategies)
 -- ══════════════════════════════════════════════════════════════════════
 
-local function findDoorScreen()
+local function byPattern()
     for _, d in next, PlayerGui:GetChildren() do
         if d:IsA("ScreenGui") and d.Enabled and matchesPattern(d.Name) then
             return d
         end
     end
-
     for _, d in next, PlayerGui:GetDescendants() do
         if d:IsA("Frame") and matchesPattern(d.Name) and visibleChain(d) then
             local s = d.AbsoluteSize
             if s.X > 200 and s.Y > 200 then return d end
         end
     end
+    return nil
+end
 
-    -- three sibling labels reading I / II / III
-    for _, guiObj in next, PlayerGui:GetChildren() do
-        if guiObj:IsA("ScreenGui") and guiObj.Enabled then
+local function byLabels()
+    for _, sg in next, PlayerGui:GetChildren() do
+        if sg:IsA("ScreenGui") and sg.Enabled then
             local n = 0
-            for _, c in next, guiObj:GetDescendants() do
+            for _, c in next, sg:GetDescendants() do
                 if c:IsA("TextButton") or c:IsA("TextLabel") then
                     local t = (c.Text or ""):lower():gsub("%s+", "")
                     if t == "i" or t == "ii" or t == "iii" then n += 1 end
                 end
             end
-            if n >= 3 then return guiObj end
+            if n >= 3 then return sg end
         end
     end
+    return nil
+end
 
+-- The door UI: three image buttons carrying one asset id, side by side.
+-- Survives any renaming and any localisation. Fills doorMap by X order.
+local function byImages()
+    for _, sg in next, PlayerGui:GetChildren() do
+        if sg:IsA("ScreenGui") and sg.Enabled then
+            local groups = {}
+            for _, c in next, sg:GetDescendants() do
+                if c:IsA("ImageButton") and c.Visible and c.Image and #c.Image > 0 then
+                    local list = groups[c.Image]
+                    if not list then list = {}; groups[c.Image] = list end
+                    list[#list + 1] = c
+                end
+            end
+            for _, list in next, groups do
+                if #list >= 3 then
+                    table.sort(list, function(a, b)
+                        return a.AbsolutePosition.X < b.AbsolutePosition.X
+                    end)
+                    local distinct, lastX = 0, nil
+                    for _, b in ipairs(list) do
+                        local x = math.floor(b.AbsolutePosition.X / 20)
+                        if x ~= lastX then distinct += 1; lastX = x end
+                    end
+                    if distinct >= 3 then
+                        for i = 1, math.min(3, #list) do
+                            doorMap[list[i]] = i
+                        end
+                        return sg
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local foundBy = "none"
+
+local function findDoorScreen()
+    local s = byPattern()
+    if s then foundBy = "name" return s end
+
+    s = byLabels()
+    if s then foundBy = "labels" return s end
+
+    s = byImages()
+    if s then foundBy = "images" return s end
+
+    foundBy = "none"
     return nil
 end
 
@@ -646,83 +611,74 @@ end
 local function render(screen, findings, buckets, unscoped, hits, stateLines, forced)
     clearBody()
 
-    emit((forced and "FORCED DUMP: " or "door screen: ") .. screen:GetFullName(),
+    emit((forced and "FORCED DUMP: " or "screen: ") .. screen:GetFullName(),
         Color3.fromRGB(120, 190, 255))
-    emit(("nodes scanned %d | flagged %d"):format(#findings, hits),
-        Color3.fromRGB(150, 158, 176))
+    emit(("matched by %s | nodes %d | flagged %d"):format(foundBy, #findings, hits),
+        Color3.fromRGB(140, 148, 166))
 
-    local names   = { "DOOR I", "DOOR II", "DOOR III" }
-    local anyDoor = false
+    local names, anyDoor = { "DOOR I", "DOOR II", "DOOR III" }, false
 
     for idx = 1, 3 do
         local b = buckets[idx]
         if b and #b > 0 then
             anyDoor = true
-            emit(names[idx], Color3.fromRGB(255, 205, 90))
+            emit(names[idx], Color3.fromRGB(255, 205, 90), 13)
             for _, f in ipairs(b) do
-                local tag = f.hidden and " [hidden]" or ""
-                emit(("  %s: %s%s"):format(f.kind, f.value, tag),
+                local tag = f.hidden and "  [hidden]" or ""
+                emit(("   %s: %s%s"):format(f.kind, f.value, tag),
                     f.hidden and Color3.fromRGB(255, 130, 130) or Color3.fromRGB(200, 210, 225))
             end
         end
     end
 
     if #unscoped > 0 then
-        emit("UNSCOPED (not bound to a door)", Color3.fromRGB(255, 205, 90))
-        local cap = math.min(#unscoped, 40)
+        emit("UNSCOPED", Color3.fromRGB(255, 205, 90))
+        local cap = math.min(#unscoped, 30)
         for i = 1, cap do
             local f = unscoped[i]
-            local tag = f.hidden and " [hidden]" or ""
-            emit(("  %s: %s%s"):format(f.kind, f.value, tag),
+            local tag = f.hidden and "  [hidden]" or ""
+            emit(("   %s: %s%s"):format(f.kind, f.value, tag),
                 f.hidden and Color3.fromRGB(255, 130, 130) or Color3.fromRGB(200, 210, 225))
         end
         if #unscoped > cap then
-            emit(("  ... %d more"):format(#unscoped - cap), Color3.fromRGB(150, 158, 176))
+            emit(("   ... %d more"):format(#unscoped - cap), Color3.fromRGB(140, 148, 166))
         end
     end
 
-    emit("")
     if anyDoor then
-        emit("VERDICT: payouts are replicated client-side.", Color3.fromRGB(120, 230, 150))
-        emit("Read the DOOR line that names a ticket, open that one.", Color3.fromRGB(200, 210, 225))
-    else
-        emit("VERDICT: no payout data in this screen.", Color3.fromRGB(255, 120, 120))
-        emit("Either the roll lands on click (server-side, nothing to read", Color3.fromRGB(200, 210, 225))
-        emit("ahead) or the container name missed the pattern list —", Color3.fromRGB(200, 210, 225))
-        emit("press F3 while the doors are visible to force a full dump.", Color3.fromRGB(200, 210, 225))
+        emit("")
+        emit("FOUND — open the door naming the ticket.", Color3.fromRGB(120, 230, 150), 14)
+    elseif #unscoped == 0 then
+        emit("")
+        emit("Nothing client-side in this screen.", Color3.fromRGB(255, 150, 110))
+        emit("Roll lands on click, or the doors are elsewhere — press F3.", Color3.fromRGB(170, 178, 196))
     end
 
     if #stateLines > 0 then
         emit("")
-        emit("replicated state", Color3.fromRGB(120, 190, 255))
-        local cap = math.min(#stateLines, 30)
-        for i = 1, cap do
-            emit("  " .. stateLines[i], Color3.fromRGB(170, 178, 196))
-        end
-        if #stateLines > cap then
-            emit(("  ... %d more"):format(#stateLines - cap), Color3.fromRGB(150, 158, 176))
+        emit("state", Color3.fromRGB(120, 190, 255))
+        for i = 1, math.min(#stateLines, 20) do
+            emit("   " .. stateLines[i], Color3.fromRGB(170, 178, 196))
         end
     end
 
     if #history > 0 then
         emit("")
-        emit("your opens (door -> payout)", Color3.fromRGB(120, 190, 255))
-        local cap = math.min(#history, 20)
-        for i = #history - cap + 1, #history do
+        emit("opens", Color3.fromRGB(120, 190, 255))
+        for i = math.max(1, #history - 9), #history do
             local h = history[i]
-            emit(("  door %d -> %s"):format(h.door or 0, h.payout),
+            emit(("   door %d -> %s"):format(h.door or 0, h.payout),
                 Color3.fromRGB(170, 178, 196))
         end
     end
 
     if #remoteLog > 0 then
         emit("")
-        emit(("remote traffic (last %d of %d)"):format(
-            math.min(#remoteLog, 12), remoteCount), Color3.fromRGB(120, 190, 255))
-        for i = math.max(1, #remoteLog - 11), #remoteLog do
+        emit(("traffic (last %d)"):format(math.min(#remoteLog, 8)),
+            Color3.fromRGB(120, 190, 255))
+        for i = math.max(1, #remoteLog - 7), #remoteLog do
             local r = remoteLog[i]
-            emit(("  %s %s :: %s"):format(r.dir, r.name, fmt(r.args)),
-                dirColor(r.dir))
+            emit(("   %s %s %s"):format(r.dir, r.name, fmt(r.args)), dirColor(r.dir))
         end
     end
 end
@@ -739,9 +695,8 @@ local function tryAutoPick(screen, buckets)
 
     local best, bestScore = nil, 0
     for idx = 1, 3 do
-        local b = buckets[idx] or {}
         local score = 0
-        for _, f in ipairs(b) do
+        for _, f in ipairs(buckets[idx] or {}) do
             local v = f.value:lower()
             if v:find("ticket", 1, true) or v:find("билет", 1, true) then score += 100 end
             if v:find("golden", 1, true) then score += 50 end
@@ -750,66 +705,141 @@ local function tryAutoPick(screen, buckets)
     end
     if not best then return end
 
-    local labels = { "i", "ii", "iii" }
-    for _, c in next, screen:GetDescendants() do
-        if c:IsA("TextButton") or c:IsA("ImageButton") then
-            local n = (c.Name or ""):lower():gsub("%s+", "")
-            if n == labels[best] or n == tostring(best) then
-                autoPickedFor = screen
-                emit(("AUTO-PICK -> door %d (score %d)"):format(best, bestScore),
-                    Color3.fromRGB(120, 230, 150))
-                task.wait(CONFIG.AutoPickDelay)
-                if has("firesignal") then
-                    pcall(firesignal, c.MouseButton1Click)
-                elseif has("getconnections") then
-                    for _, conn in next, getconnections(c.MouseButton1Click) do
-                        pcall(function() conn:Fire() end)
+    for inst, idx in next, doorMap do
+        if idx == best and (inst:IsA("TextButton") or inst:IsA("ImageButton")) then
+            autoPickedFor = screen
+            emit(("AUTO-PICK -> door %d"):format(best), Color3.fromRGB(120, 230, 150))
+            task.wait(CONFIG.AutoPickDelay)
+            local ok = pcall(function()
+                if CAP.firesignal then
+                    firesignal(inst.MouseButton1Click)
+                elseif CAP.getconnections then
+                    for _, conn in next, getconnections(inst.MouseButton1Click) do
+                        conn:Fire()
                     end
                 end
-                return
-            end
+            end)
+            if not ok then emit("AUTO-PICK: executor refused", Color3.fromRGB(255, 120, 120)) end
+            return
         end
     end
 end
 
 -- ══════════════════════════════════════════════════════════════════════
--- MAIN LOOP
+-- REMOTE CAPTURE  (installed later, after the UI is on screen)
 -- ══════════════════════════════════════════════════════════════════════
 
-local lastSignature = nil
-local lastRender    = 0
-local lastState     = 0
-local cachedState   = {}
-
-local function refreshState(force)
-    if not force and os.clock() - lastState < 2 then return cachedState end
-    lastState  = os.clock()
-    cachedState = scanState()
-    return cachedState
+local function pushRemote(dir, name, method, args)
+    remoteCount += 1
+    table.insert(remoteLog, { t = os.clock(), dir = dir, name = name, method = method, args = args })
+    while #remoteLog > CONFIG.HistorySize do
+        table.remove(remoteLog, 1)
+    end
 end
 
-local function runPassive()
-    local screen = findDoorScreen()
-    if not screen then
-        lastSignature = nil
-        status.Text = "watching… F3 dump"
+local wrapped = setmetatable({}, { __mode = "k" })
+
+local function rewire(signal, dir, owner, method)
+    if not CAP.getconnections then return end
+    local ok, conns = pcall(getconnections, signal)
+    if not ok or not conns then return end
+    if #conns > 64 then return end
+    for _, c in next, conns do
+        local fn = c.Function
+        if fn and not wrapped[fn] then
+            wrapped[fn] = true
+            pcall(function() c:Disable() end)
+            signal:Connect(function(...)
+                pcall(pushRemote, dir, owner:GetFullName(), method, { ... })
+                return fn(...)
+            end)
+        end
+    end
+end
+
+local function wireTree(container)
+    for _, d in next, container:GetDescendants() do
+        if d:IsA("RemoteEvent") then
+            rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
+        elseif d:IsA("RemoteFunction") then
+            rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
+        end
+    end
+end
+
+local function installNamecallHook()
+    if not (CAP.getnamecallmethod and (CAP.hookmetamethod or CAP.getrawmetatable)) then
+        error("executor has no namecall API", 0)
+    end
+
+    local handler = function(self, ...)
+        local method = getnamecallmethod()
+        if method == "FireServer" or method == "InvokeServer" then
+            local args = { ... }
+            pcall(pushRemote, "OUT", self:GetFullName(), method, args)
+            if #args >= 1 and type(args[1]) == "number"
+            and args[1] >= 1 and args[1] <= 3 then
+                pendingPick = args[1]
+            end
+        end
+        return handler.old(self, ...)
+    end
+
+    local function wrap(fn)
+        if CAP.newcclosure then return newcclosure(fn) end
+        return fn
+    end
+
+    if CAP.hookmetamethod then
+        handler.old = hookmetamethod(game, "__namecall", wrap(handler))
         return
     end
 
-    local sig = screen:GetFullName() .. "#" .. tostring(#screen:GetDescendants())
-    if sig == lastSignature then return end
-    if os.clock() - lastRender < 0.5 then return end
-
-    lastSignature = sig
-    lastRender    = os.clock()
-    status.Text   = "door screen found"
-
-    local findings, buckets, unscoped, hits = analyse(screen)
-    render(screen, findings, buckets, unscoped, hits, refreshState(false), false)
-    tryAutoPick(screen, buckets)
+    local mt  = getrawmetatable(game)
+    handler.old = mt.__namecall
+    if CAP.setreadonly then setreadonly(mt, false) end
+    mt.__namecall = wrap(handler)
+    if CAP.setreadonly then setreadonly(mt, true) end
 end
 
--- F3 forces a dump of whichever enabled ScreenGui is largest on screen.
+-- ══════════════════════════════════════════════════════════════════════
+-- STAGED INSTALL  — each step isolated, each step reported
+-- ══════════════════════════════════════════════════════════════════════
+
+local function stage(name, fn)
+    local ok, err = pcall(fn)
+    if ok then
+        emit(("  %s: ok"):format(name), Color3.fromRGB(120, 200, 140))
+    else
+        emit(("  %s: FAIL — %s"):format(name, tostring(err)), Color3.fromRGB(255, 120, 120))
+        warn(("[FD] %s: %s"):format(name, tostring(err)))
+    end
+    return ok
+end
+
+stage("namecall hook", installNamecallHook)
+stage("incoming wire", function()
+    wireTree(RS)
+    wireTree(game:GetService("Workspace"))
+end)
+stage("late wire", function()
+    RS.DescendantAdded:Connect(function(d)
+        task.defer(function()
+            pcall(function()
+                if d:IsA("RemoteEvent") then
+                    rewire(d.OnClientEvent, "IN", d, "OnClientEvent")
+                elseif d:IsA("RemoteFunction") then
+                    rewire(d.OnClientInvoke, "IN", d, "OnClientInvoke")
+                end
+            end)
+        end)
+    end)
+end)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- HOTKEYS  (F3 works with zero executor support)
+-- ══════════════════════════════════════════════════════════════════════
+
 local function forcedDump()
     local best, bestArea = nil, 0
     for _, d in next, PlayerGui:GetChildren() do
@@ -818,8 +848,7 @@ local function forcedDump()
             for _, c in next, d:GetDescendants() do
                 if c:IsA("GuiObject") and c.Visible then
                     local s = c.AbsoluteSize
-                    local a = s.X * s.Y
-                    if a > area then area = a end
+                    if s.X * s.Y > area then area = s.X * s.Y end
                 end
             end
             if area > bestArea then best, bestArea = d, area end
@@ -831,7 +860,7 @@ local function forcedDump()
         return
     end
     local findings, buckets, unscoped, hits = analyse(best)
-    render(best, findings, buckets, unscoped, hits, refreshState(true), true)
+    render(best, findings, buckets, unscoped, hits, scanState(), true)
     status.Text = "forced dump"
 end
 
@@ -848,27 +877,51 @@ do
     end)
 end
 
+-- ══════════════════════════════════════════════════════════════════════
+-- MAIN LOOP
+-- ══════════════════════════════════════════════════════════════════════
+
+local lastSignature, lastRender = nil, 0
+
 task.spawn(function()
-    while getgenv().ForsakenDetectorLoaded do
-        local ok, err = pcall(runPassive)
+    while (not getgenv) or getgenv().ForsakenDetectorLoaded do
+        local ok, err = pcall(function()
+            local screen = findDoorScreen()
+            if not screen then
+                lastSignature = nil
+                status.Text = "watching…  F3 dump"
+                return
+            end
+
+            local sig = screen:GetFullName() .. "#" .. tostring(#screen:GetDescendants())
+            if sig == lastSignature then return end
+            if os.clock() - lastRender < 0.5 then return end
+
+            lastSignature = sig
+            lastRender    = os.clock()
+
+            status.Text = "doors found (" .. foundBy .. ")"
+            local findings, buckets, unscoped, hits = analyse(screen)
+            render(screen, findings, buckets, unscoped, hits, scanState(), false)
+            tryAutoPick(screen, buckets)
+        end)
         if not ok then warn("[FD] loop: " .. tostring(err)) end
         task.wait(CONFIG.PollInterval)
     end
 end)
 
--- record which door produced what, for the history table
+-- door -> payout history
 task.spawn(function()
     local seenCount = 0
-    while getgenv().ForsakenDetectorLoaded do
+    while (not getgenv) or getgenv().ForsakenDetectorLoaded do
         if #remoteLog > seenCount then
             for i = seenCount + 1, #remoteLog do
                 local r = remoteLog[i]
-                if r.dir == "IN" then
+                if r.dir == "IN" and pendingPick then
                     local s = fmt(r.args)
-                    if (s:lower():find("candy", 1, true)
-                    or s:lower():find("cane", 1, true)
-                    or s:lower():find("ticket", 1, true))
-                    and pendingPick then
+                    local l = s:lower()
+                    if l:find("candy", 1, true) or l:find("cane", 1, true)
+                    or l:find("ticket", 1, true) then
                         history[#history + 1] = { door = pendingPick, payout = s }
                         if #history > 50 then table.remove(history, 1) end
                         pendingPick = nil
@@ -881,8 +934,10 @@ task.spawn(function()
     end
 end)
 
-getgenv().ForsakenDetectorUnload = function()
-    getgenv().ForsakenDetectorLoaded = false
-    if gui and gui.Parent then gui:Destroy() end
-    print("[FD] unloaded")
+if getgenv then
+    getgenv().ForsakenDetectorUnload = function()
+        getgenv().ForsakenDetectorLoaded = false
+        if gui and gui.Parent then gui:Destroy() end
+        print("[FD] unloaded")
+    end
 end
