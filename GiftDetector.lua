@@ -767,8 +767,27 @@ local function wireTree(container)
 end
 
 local function installNamecallHook()
-    if not (CAP.getnamecallmethod and (CAP.hookmetamethod or CAP.getrawmetatable)) then
-        error("executor has no namecall API", 0)
+    if not CAP.getnamecallmethod then
+        error("executor has no getnamecallmethod", 0)
+    end
+
+    -- grab the original before installing anything; if this is nil there is
+    -- nothing to chain to and installing a hook would stack recursion
+    local mt, orig
+    if CAP.getrawmetatable then
+        local okMt, m = pcall(getrawmetatable, game)
+        if okMt and type(m) == "table" then
+            mt = m
+            local okG, val = pcall(function() return m.__namecall end)
+            if okG and type(val) == "function" then orig = val end
+            if not orig then
+                local okR, raw = pcall(rawget, m, "__namecall")
+                if okR and type(raw) == "function" then orig = raw end
+            end
+        end
+    end
+    if type(orig) ~= "function" then
+        error("original __namecall not reachable", 0)
     end
 
     local handler = function(self, ...)
@@ -781,24 +800,28 @@ local function installNamecallHook()
                 pendingPick = args[1]
             end
         end
-        return handler.old(self, ...)
+        return orig(self, ...)
     end
 
     local function wrap(fn)
-        if CAP.newcclosure then return newcclosure(fn) end
+        if CAP.newcclosure then
+            local ok, w = pcall(newcclosure, fn)
+            if ok then return w end
+        end
         return fn
     end
 
     if CAP.hookmetamethod then
-        handler.old = hookmetamethod(game, "__namecall", wrap(handler))
-        return
+        local ok, res = pcall(hookmetamethod, game, "__namecall", wrap(handler))
+        if ok then return end
+        -- fall through to rawset path on executor-specific refusal
     end
 
-    local mt  = getrawmetatable(game)
-    handler.old = mt.__namecall
-    if CAP.setreadonly then setreadonly(mt, false) end
-    mt.__namecall = wrap(handler)
-    if CAP.setreadonly then setreadonly(mt, true) end
+    if not mt then error("cannot reach the game metatable", 0) end
+    if CAP.setreadonly then pcall(setreadonly, mt, false) end
+    local okSet = pcall(rawset, mt, "__namecall", wrap(handler))
+    if CAP.setreadonly then pcall(setreadonly, mt, true) end
+    if not okSet then error("rawset on the game metatable was refused", 0) end
 end
 
 -- ══════════════════════════════════════════════════════════════════════
