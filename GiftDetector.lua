@@ -26,6 +26,10 @@ if getgenv and getgenv().ForsakenDetectorLoaded then
 end
 if getgenv then getgenv().ForsakenDetectorLoaded = true end
 
+-- Bumped on every push. Printed in the panel so a cached copy of the chunk
+-- is impossible to mistake for a fresh one.
+local BUILD = "2026-12-14.4"
+
 -- ══════════════════════════════════════════════════════════════════════
 -- CONFIG
 -- ══════════════════════════════════════════════════════════════════════
@@ -303,7 +307,7 @@ collapseBtn.MouseButton1Click:Connect(toggleBody)
 -- boot lines go up before any executor call is attempted
 local function mark(b) return b and "ok" or "-" end
 
-emit("Forsaken Detector", Color3.fromRGB(120, 230, 150), 14)
+emit("Forsaken Detector  build " .. BUILD, Color3.fromRGB(120, 230, 150), 14)
 emit(("executor: meta=%s conns=%s fire=%s"):format(
     mark(CAP.hookmetamethod or CAP.getrawmetatable),
     mark(CAP.getconnections), mark(CAP.firesignal)),
