@@ -39,7 +39,6 @@ local CONFIG = {
     AutoPick      = false,
     AutoPickDelay = 0.35,
     ShowImages    = true,
-    Compact       = true,   -- shrink the panel while it has nothing to show
 
     Width  = 580,
     Height = 420,
@@ -143,7 +142,7 @@ gui.DisplayOrder   = 9999
 gui.Parent         = PlayerGui
 
 local root = Instance.new("Frame")
-root.Size                   = UDim2.fromOffset(CONFIG.Width, 120)
+root.Size                   = UDim2.fromOffset(CONFIG.Width, CONFIG.Height)
 root.Position               = UDim2.new(0.5, -CONFIG.Width / 2, 0, 60)
 root.BackgroundColor3       = Color3.fromRGB(16, 17, 22)
 root.BackgroundTransparency = 0.05
