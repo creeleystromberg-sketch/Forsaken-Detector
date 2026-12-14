@@ -19,8 +19,35 @@ and the Golden Ticket, so the panel is built around exactly those two outcomes.
 
 ## Load
 
+Fastest path — paste into Delta and execute:
+
 ```lua
--- executor -> Execute, while sitting in the lobby
+loadstring(game:HttpGet("https://raw.githubusercontent.com/creeleystromberg-sketch/Forsaken-Detector/main/GiftDetector.lua"))()
+```
+
+Mirror (same file, `text/x-lua`):
+
+```lua
+loadstring(game:HttpGet("https://creeleystromberg-sketch.github.io/Forsaken-Detector/GiftDetector.lua"))()
+```
+
+Both CDNs cache for a few minutes. To force the newest copy, append a version
+query — every distinct query string is a distinct cache entry:
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/creeleystromberg-sketch/Forsaken-Detector/main/GiftDetector.lua?v=2"))()
+```
+
+`publish.ps1` does the commit, the push and prints a ready line with a fresh
+timestamp in `?v=`:
+
+```powershell
+.\publish.ps1 -Message "config: live door patterns"
+```
+
+Then in the executor:
+
+```lua
 -- F2 collapse panel
 -- F3 force-dump the current screen
 getgenv().ForsakenDetectorUnload()  -- unload
